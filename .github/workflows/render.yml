@@ -1,0 +1,42 @@
+name: Create Animation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.py"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install numpy pygame "imageio[ffmpeg]"
+
+      - name: Render video
+        env:
+          SDL_VIDEODRIVER: dummy
+        run: |
+          python "lily_bouquet (1).py" --export social
+          find . -name "*.mp4"       
+                    - name: Save video
+            run: |
+              mkdir -p video
+              cp "../video/lily_bouquet (1).mp4" video/animation.mp4
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add video/animation.mp4
+              git commit -m "Add animation" || true
+              git push
