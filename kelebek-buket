@@ -1,0 +1,935 @@
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import pygame
+
+# Temel tuval ve animasyon ayarları
+WIDTH, HEIGHT = 1080, 1920
+VIDEO_SCALE = 4 / 3
+FPS = 30
+VIDEO_FOLDER = "video"
+LOOP_SECONDS = 11.0
+INTRO_SECONDS = 4.0
+BACKGROUND = (6, 6, 8)
+SEED = 14
+
+# Buket ve sahne oranları
+LILY_COUNT = 9
+ROSE_COUNT = 14
+LEAF_COUNT = 34
+PARTICLE_COUNT = 2200
+BUTTERFLY_ENABLED = True
+BUTTERFLY_FLAPS = 28.0
+
+CAMERA_DISTANCE = 16.5
+CAMERA_TILT_DEG = 26.0
+VIEW_WIDTH = 7.4
+CENTER_Y = 0.65
+
+CHAR_SIZE = 10
+LINE_HEIGHT = 0.96
+CELL_FILL = 0.54
+BRIGHTNESS = 1.24
+HUD_SIZE = 24
+HUD_MARGIN = 52
+AUTHOR_LABEL = "lily-bouquet-studio"
+
+# Renk paleti
+LILY_WHITE = np.array([255.0, 240.0, 247.0], dtype=np.float32)
+LILY_PINK = np.array([248.0, 96.0, 166.0], dtype=np.float32)
+LILY_DEEP = np.array([204.0, 18.0, 98.0], dtype=np.float32)
+LILY_THROAT = np.array([196.0, 218.0, 88.0], dtype=np.float32)
+LILY_SPOT = np.array([118.0, 8.0, 48.0], dtype=np.float32)
+
+ROSE_PINK_LIGHT = np.array([246.0, 154.0, 162.0], dtype=np.float32)
+ROSE_PINK_DARK = np.array([134.0, 34.0, 56.0], dtype=np.float32)
+ROSE_CREAM_LIGHT = np.array([252.0, 232.0, 190.0], dtype=np.float32)
+ROSE_CREAM_DARK = np.array([150.0, 102.0, 58.0], dtype=np.float32)
+
+LEAF_LIGHT = np.array([108.0, 164.0, 78.0], dtype=np.float32)
+LEAF_DARK = np.array([18.0, 50.0, 28.0], dtype=np.float32)
+
+WRAP_LIGHT = np.array([244.0, 166.0, 188.0], dtype=np.float32)
+WRAP_DARK = np.array([148.0, 62.0, 94.0], dtype=np.float32)
+
+RIBBON_LIGHT = np.array([255.0, 236.0, 226.0], dtype=np.float32)
+RIBBON_DARK = np.array([178.0, 118.0, 124.0], dtype=np.float32)
+
+WING_LIGHT = np.array([124.0, 224.0, 255.0], dtype=np.float32)
+WING_MID = np.array([28.0, 124.0, 246.0], dtype=np.float32)
+WING_EDGE = np.array([22.0, 36.0, 88.0], dtype=np.float32)
+SPARK_COLOR = np.array([164.0, 228.0, 255.0], dtype=np.float32)
+
+# Malzeme kodları ve karakter glifleri
+MAT_EMPTY = 0
+MAT_LILY = 1
+MAT_STAMEN = 2
+MAT_ROSE = 3
+MAT_LEAF = 4
+MAT_WRAP = 5
+MAT_RIBBON = 6
+MAT_WING = 7
+MAT_SPARK = 8
+
+GLYPH_SETS = (
+    (" ", " ", " "),
+    ("~:", "lily()", "bloom{}"),
+    ("i:", "ij", "01"),
+    ("(;)", "rose()", "rose{}"),
+    (";, ", "leaf;", "leaf()"),
+    (":;", "wrap=", "cone[]"),
+    ("=-", "bow()", "ribbon"),
+    ("\\/", "fly()", "morpho"),
+    ("*", "+", "@"),
+)
+
+TAU = math.tau
+GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
+LIGHT_KEY = np.array([-0.52, 0.68, 0.52], dtype=np.float32)
+LIGHT_KEY /= np.linalg.norm(LIGHT_KEY)
+LIGHT_RIM = np.array([0.78, 0.36, 0.14], dtype=np.float32)
+LIGHT_RIM /= np.linalg.norm(LIGHT_RIM)
+
+
+def normalize_vec(v: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(v, axis=-1, keepdims=True)
+    return v / np.maximum(norms, 1e-8)
+
+
+def smooth_step(edge0: float | np.ndarray, edge1: float | np.ndarray, x: float | np.ndarray) -> float | np.ndarray:
+    t = np.clip((np.asarray(x, dtype=np.float32) - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def lerp_color(c0: np.ndarray, c1: np.ndarray, factor: np.ndarray) -> np.ndarray:
+    f = np.asarray(factor, dtype=np.float32)[..., None]
+    return c0 * (1.0 - f) + c1 * f
+
+
+def direction_from_angles(polar_rad: float, azimuth_rad: float) -> np.ndarray:
+    sp = math.sin(polar_rad)
+    cp = math.cos(polar_rad)
+    return np.array([sp * math.sin(azimuth_rad), cp, sp * math.cos(azimuth_rad)], dtype=np.float32)
+
+
+def local_basis(axis: np.ndarray, spin_rad: float) -> np.ndarray:
+    ref = np.array([0.0, 0.0, 1.0], dtype=np.float32) if abs(float(axis[1])) > 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    right = normalize_vec(np.cross(ref, axis))
+    forward = np.cross(right, axis)
+    c, s = math.cos(spin_rad), math.sin(spin_rad)
+    u = c * right + s * forward
+    w = c * forward - s * right
+    return np.stack([u, axis, w], axis=0)
+
+
+def cubic_bezier_curve(ctrl: Iterable[tuple[float, float, float]], samples: int) -> np.ndarray:
+    pts = np.asarray(list(ctrl), dtype=np.float32)
+    t = np.linspace(0.0, 1.0, samples, dtype=np.float32)[:, None]
+    inv = 1.0 - t
+    return (
+        (inv ** 3) * pts[0]
+        + 3.0 * (inv ** 2) * t * pts[1]
+        + 3.0 * inv * (t ** 2) * pts[2]
+        + (t ** 3) * pts[3]
+    )
+
+
+def compute_grid_normals(grid: np.ndarray) -> np.ndarray:
+    du = np.gradient(grid, axis=0)
+    dv = np.gradient(grid, axis=1)
+    return normalize_vec(np.cross(du, dv))
+
+
+@dataclass
+class PointCloud:
+    positions: np.ndarray
+    normals: np.ndarray
+    colors: np.ndarray
+    materials: np.ndarray
+    anchors: np.ndarray
+
+    @classmethod
+    def from_parts(cls, parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]) -> "PointCloud":
+        pos = np.concatenate([p[0].reshape(-1, 3) for p in parts], axis=0).astype(np.float32)
+        nrm = np.concatenate([p[1].reshape(-1, 3) for p in parts], axis=0).astype(np.float32)
+        col = np.concatenate([p[2].reshape(-1, 3) for p in parts], axis=0).astype(np.float32)
+        mat = np.concatenate([p[3].reshape(-1) for p in parts], axis=0).astype(np.int64)
+        return cls(pos, nrm, col, mat, pos.copy())
+
+
+def build_wrap_and_ribbon(rng: np.random.Generator, step_size: float) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    # Buket kağıdı külahı (iki katmanlı kıvrımlı yapı)
+    n_angles = max(48, int(TAU * 2.2 / step_size))
+    n_steps = max(36, int(5.4 / step_size))
+    angles = np.linspace(0.0, TAU, n_angles, endpoint=False)[None, :]
+    progress = np.linspace(0.0, 1.0, n_steps)[:, None]
+
+    stops = np.array([0.0, 0.14, 0.48, 0.78, 1.0], dtype=np.float32)
+    radii_table = np.array([0.62, 0.45, 1.38, 2.25, 2.85], dtype=np.float32)
+    heights_table = np.array([-4.65, -3.75, -1.75, -0.55, 0.15], dtype=np.float32)
+
+    for layer_idx, (lobes, phase_shift, radius_offset) in enumerate(((5, 0.25, 0.0), (6, 0.85, 0.08))):
+        scallop = np.abs(((angles / TAU * lobes + phase_shift) % 1.0) * 2.0 - 1.0)
+        q = np.clip(progress * (0.86 + (0.20 - 0.04 * layer_idx) * (scallop ** 1.15)), 0.0, 1.0)
+        pleat = np.sin(angles * lobes * 3.0 + layer_idx * 1.3) + 0.45 * np.cos(angles * lobes * 5.0)
+        r = np.interp(q, stops, radii_table) + radius_offset * smooth_step(0.2, 0.85, q)
+        r = r * (1.0 + 0.035 * pleat * smooth_step(0.05, 0.45, q))
+        y = np.interp(q, stops, heights_table) - 0.08 * layer_idx * smooth_step(0.25, 0.9, q)
+
+        grid = np.stack([r * np.sin(angles), y, r * np.cos(angles)], axis=-1)
+        normals = compute_grid_normals(grid)
+        shade = np.clip(0.55 + 0.12 * pleat + 0.32 * smooth_step(0.3, 1.0, progress), 0.0, 1.0)
+        colors = lerp_color(WRAP_DARK, WRAP_LIGHT, shade)
+        materials = np.full(grid.shape[:2], MAT_WRAP, dtype=np.int64)
+        parts.append((grid, normals, colors, materials))
+
+    # Gövde bandı ve ön kurdele fiyonk halkaları + kuyrukları
+    band_a = np.linspace(0.0, TAU, max(36, int(TAU * 0.6 / step_size)), endpoint=False)[None, :]
+    band_h = np.linspace(-1.0, 1.0, 10)[:, None]
+    band_r = 0.46 + 0.025 * np.cos(band_h * 2.5)
+    band_grid = np.stack([band_r * np.sin(band_a), -3.82 + 0.16 * band_h * np.ones_like(band_a), band_r * np.cos(band_a)], axis=-1)
+    band_nrm = compute_grid_normals(band_grid)
+    band_col = lerp_color(RIBBON_DARK, RIBBON_LIGHT, 0.75 + 0.25 * np.sin(band_h * 8.0) * np.ones_like(band_a))
+    parts.append((band_grid, band_nrm, band_col, np.full(band_grid.shape[:2], MAT_RIBBON, dtype=np.int64)))
+
+    knot_pos = np.array([0.0, -3.80, 0.50], dtype=np.float32)
+    for side_sign in (-1.0, 1.0):
+        loop_pts = cubic_bezier_curve(
+            [
+                (0.0, 0.0, 0.0),
+                (side_sign * 0.85, 0.72, 0.16),
+                (side_sign * 1.42, -0.22, 0.20),
+                (0.0, 0.0, 0.08),
+            ],
+            48,
+        )
+        tail_pts = cubic_bezier_curve(
+            [
+                (0.0, 0.0, 0.06),
+                (side_sign * 0.22, -0.35, 0.20),
+                (side_sign * 0.34, -0.78, 0.22),
+                (side_sign * 0.64, -1.25, 0.28),
+            ],
+            32,
+        )
+        for curve_pts, base_w, is_loop in ((loop_pts, 0.16, True), (tail_pts, 0.12, False)):
+            u = np.linspace(0.0, 1.0, len(curve_pts))[:, None]
+            v = np.linspace(-1.0, 1.0, 7)[None, :]
+            tangent = normalize_vec(np.gradient(curve_pts, axis=0))
+            across = normalize_vec(np.cross(tangent, np.array([0.0, 0.0, 1.0], dtype=np.float32)))
+            pinch = smooth_step(1.0, 0.65, u) if is_loop else 1.0
+            width = base_w * (0.4 + 0.6 * smooth_step(0.0, 0.25, u) * pinch)
+            ribbon_grid = knot_pos + curve_pts[:, None, :] + across[:, None, :] * (width * v)[..., None]
+            ribbon_nrm = compute_grid_normals(ribbon_grid)
+            ribbon_col = lerp_color(RIBBON_DARK, RIBBON_LIGHT, np.clip(0.55 + 0.45 * np.abs(v) * np.ones_like(u), 0.0, 1.0))
+            parts.append((ribbon_grid, ribbon_nrm, ribbon_col, np.full(ribbon_grid.shape[:2], MAT_RIBBON, dtype=np.int64)))
+
+    # Düğüm merkezi
+    sphere_pts = normalize_vec(rng.normal(0.0, 1.0, (240, 3)).astype(np.float32))
+    knot_ball = knot_pos + np.array([0.0, 0.0, 0.08], dtype=np.float32) + sphere_pts * np.array([0.13, 0.15, 0.11], dtype=np.float32)
+    parts.append((knot_ball, sphere_pts, np.broadcast_to(RIBBON_LIGHT, knot_ball.shape), np.full(len(knot_ball), MAT_RIBBON, dtype=np.int64)))
+
+    return parts
+
+
+def build_leaves(rng: np.random.Generator, step_size: float) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    dome_origin = np.array([0.0, -0.35, 0.0], dtype=np.float32)
+
+    for idx in range(LEAF_COUNT):
+        az = TAU * (idx + rng.uniform(-0.25, 0.25)) / LEAF_COUNT + GOLDEN_ANGLE * (idx % 3)
+        polar = math.radians(rng.uniform(54.0, 92.0))
+        axis = direction_from_angles(polar, az)
+        basis = local_basis(axis, rng.uniform(-0.4, 0.4))
+
+        leaf_len = rng.uniform(0.95, 1.38)
+        leaf_w = rng.uniform(0.14, 0.22)
+        ns = max(10, int(leaf_len / step_size))
+        nv = 7
+        s = np.linspace(0.0, 1.0, ns)[:, None]
+        v = np.linspace(-1.0, 1.0, nv)[None, :]
+
+        profile_w = leaf_w * (np.sin(math.pi * (s ** 0.78)) ** 0.85)
+        arch_y = 0.28 * (s ** 1.7) - 0.06 * (v ** 2)
+        pos = dome_origin + axis * (1.25 + leaf_len * s)[..., None] + basis[0] * (profile_w * v)[..., None] + basis[1] * arch_y[..., None]
+        nrm = compute_grid_normals(pos)
+        tone = np.clip(0.25 + 0.55 * s - 0.25 * np.abs(v) + rng.uniform(-0.08, 0.08), 0.0, 1.0)
+        col = lerp_color(LEAF_DARK, LEAF_LIGHT, tone)
+        parts.append((pos, nrm, col, np.full(pos.shape[:2], MAT_LEAF, dtype=np.int64)))
+
+    return parts
+
+
+def build_roses(rng: np.random.Generator, step_size: float) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    dome_origin = np.array([0.0, -0.35, 0.0], dtype=np.float32)
+
+    # Gül yönlerini buket kubbesine dengeli dağıt
+    rose_axes: list[np.ndarray] = []
+    attempts = 0
+    while len(rose_axes) < ROSE_COUNT and attempts < 4000:
+        attempts += 1
+        cand = normalize_vec(rng.normal(0.0, 1.0, 3).astype(np.float32))
+        if cand[1] < -0.25:
+            continue
+        if all(float(np.dot(cand, existing)) < 0.78 for existing in rose_axes):
+            rose_axes.append(cand)
+
+    petal_count = 15
+    for r_idx, axis in enumerate(rose_axes):
+        is_cream = (r_idx % 3 == 0)
+        c_light = ROSE_CREAM_LIGHT if is_cream else ROSE_PINK_LIGHT
+        c_dark = ROSE_CREAM_DARK if is_cream else ROSE_PINK_DARK
+        basis = local_basis(axis, rng.uniform(0.0, TAU))
+        center = dome_origin + axis * 1.52
+        rose_radius = rng.uniform(0.40, 0.50)
+
+        for p_idx in range(petal_count):
+            q = p_idx / max(1, petal_count - 1)
+            reach = rose_radius * (0.88 + 0.25 * q)
+            span = 1.28 - 0.45 * q
+            ns = max(7, int(0.8 * reach / step_size))
+            nu = max(7, int(1.8 * reach * (0.35 + 0.65 * q) / step_size))
+
+            s = np.linspace(0.22, 1.0, ns)[:, None]
+            u = np.linspace(-1.0, 1.0, nu)[None, :]
+            lean = math.radians(6.0 + 60.0 * (q ** 1.1))
+            curl = 0.48 * q * smooth_step(0.60, 1.0, s)
+            edge_trim = 1.0 - 0.22 * (np.abs(u) ** 2.4)
+
+            rad = 0.04 + 0.10 * q + reach * s * edge_trim * math.sin(lean) * 0.82 + 0.10 * curl
+            h = reach * s * edge_trim * math.cos(lean) * (1.0 - 0.10 * q) - 0.08 * curl
+            theta = GOLDEN_ANGLE * p_idx + u * span
+
+            local_pts = np.stack([rad * np.cos(theta), h, rad * np.sin(theta)], axis=-1)
+            world_pts = center + local_pts @ basis
+            nrm = compute_grid_normals(world_pts)
+            shade = np.clip(smooth_step(0.55, 1.0, s) * (0.85 + 0.15 * q), 0.0, 1.0)
+            col = lerp_color(c_dark, c_light, shade)
+            parts.append((world_pts, nrm, col, np.full(world_pts.shape[:2], MAT_ROSE, dtype=np.int64)))
+
+    return parts
+
+
+@dataclass
+class LilyBloom:
+    origin: np.ndarray
+    basis: np.ndarray
+    scale: float
+    phase_offset: float
+    petal_local: np.ndarray
+    petal_normals: np.ndarray
+    petal_colors: np.ndarray
+    petal_materials: np.ndarray
+    stamen_local: np.ndarray
+    stamen_normals: np.ndarray
+    stamen_colors: np.ndarray
+    stamen_materials: np.ndarray
+
+
+def create_lily_bloom(rng: np.random.Generator, axis: np.ndarray, scale: float, phase_offset: float, step_size: float) -> LilyBloom:
+    dome_origin = np.array([0.0, -0.35, 0.0], dtype=np.float32)
+    origin = dome_origin + axis * 1.68
+    basis = local_basis(axis, rng.uniform(0.0, TAU))
+
+    petal_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    petal_len = 1.18
+    for p_idx in range(6):
+        is_sepal = (p_idx % 2 == 1)
+        w_max = 0.22 if is_sepal else 0.32
+        ns = max(14, int(petal_len / step_size))
+        nv = max(9, int(2.0 * w_max / step_size))
+
+        s = np.linspace(0.0, 1.0, ns)[:, None]
+        v = np.linspace(-1.0, 1.0, nv)[None, :]
+        az = TAU * p_idx / 6.0
+
+        envelope = np.maximum(np.sin(math.pi * ((0.08 + 0.92 * s) ** 0.92)), 0.0) ** 0.78
+        wave_phase = rng.uniform(0.0, TAU)
+        ripples = 0.045 * np.sin(16.0 * s + wave_phase) * (np.abs(v) ** 2.2) * envelope
+        keel_lift = (0.15 * (v ** 2) - 0.05 * np.exp(-((v / 0.16) ** 2))) * envelope + ripples
+
+        # Açılma açısı: s boyunca kademeli kıvrılır
+        base_bend = math.radians(18.0 + 78.0 * (s ** 1.15))
+        radial_dist = 0.06 + petal_len * np.sin(base_bend) * 0.55 - keel_lift * np.cos(base_bend)
+        y_height = petal_len * np.cos(base_bend) * 0.75 + keel_lift * np.sin(base_bend)
+        across_x = v * envelope * w_max
+
+        ca, sa = math.cos(az), math.sin(az)
+        px = radial_dist * ca - across_x * sa
+        pz = radial_dist * sa + across_x * ca
+        grid = np.stack([px, y_height, pz], axis=-1).astype(np.float32)
+        nrm = compute_grid_normals(grid)
+
+        # Taç yaprak rengi: iç boğazda sarı-yeşil, ortada pembe damar, kenarda beyaz-pembe
+        pink_mask = smooth_step(0.95, 0.25, np.abs(v)) * (0.25 + 0.75 * smooth_step(1.0, 0.55, s))
+        deep_vein = (0.5 + 0.5 * np.cos(v * 26.0)) ** 3 * smooth_step(0.85, 0.35, s)
+        throat_mask = smooth_step(0.32, 0.08, s) * np.exp(-((v / 0.32) ** 2))
+
+        col = lerp_color(LILY_WHITE, LILY_PINK, pink_mask)
+        col = lerp_color(col, LILY_DEEP, 0.65 * deep_vein)
+        col = lerp_color(col, LILY_THROAT, 0.75 * throat_mask)
+
+        # Benekler
+        spot_count = 18 if is_sepal else 28
+        spot_s = 0.16 + 0.45 * rng.random(spot_count)
+        spot_v = rng.uniform(-0.62, 0.62, spot_count)
+        ds = (s[..., None] - spot_s) * 4.5
+        dv = (v[..., None] - spot_v) * 3.8
+        spot_peak = np.exp(-(ds ** 2 + dv ** 2) / 0.045).max(axis=-1)
+        col = lerp_color(col, LILY_SPOT, 0.85 * np.clip(spot_peak, 0.0, 1.0))
+
+        petal_parts.append((grid, nrm, col, np.full(grid.shape[:2], MAT_LILY, dtype=np.int64)))
+
+    p_cloud = PointCloud.from_parts(petal_parts)
+
+    # Erkek organlar ve ortadaki tepecik
+    stamen_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for k in range(7):
+        is_pistil = (k == 6)
+        ang = TAU * (k + 0.5) / 6.0
+        out_dir = np.array([math.cos(ang), 0.0, math.sin(ang)], dtype=np.float32)
+        reach = 0.84 if is_pistil else 0.68
+        spread = 0.12 if is_pistil else 0.42
+        curve = cubic_bezier_curve(
+            [
+                (0.0, 0.05, 0.0),
+                (float(out_dir[0]) * spread * 0.2, reach * 0.42, float(out_dir[2]) * spread * 0.2),
+                (float(out_dir[0]) * spread * 0.6, reach * 0.80, float(out_dir[2]) * spread * 0.6),
+                (float(out_dir[0]) * spread, reach, float(out_dir[2]) * spread),
+            ],
+            18,
+        )
+        t_param = np.linspace(-1.0, 1.0, 5)[None, :]
+        fil_r = 0.015 if not is_pistil else 0.020
+        side_v = normalize_vec(np.cross(curve[1:] - curve[:-1], np.array([0.0, 1.0, 0.0], dtype=np.float32)))
+        side_v = np.vstack([side_v, side_v[-1:]])
+        fil_grid = curve[:, None, :] + side_v[:, None, :] * (fil_r * t_param)[..., None]
+        fil_nrm = compute_grid_normals(fil_grid)
+        fil_col = np.broadcast_to(LILY_THROAT, fil_grid.shape).copy()
+        stamen_parts.append((fil_grid, fil_nrm, fil_col, np.full(fil_grid.shape[:2], MAT_STAMEN, dtype=np.int64)))
+
+        tip = curve[-1]
+        tip_ball = normalize_vec(rng.normal(0.0, 1.0, (48, 3)).astype(np.float32))
+        tip_scale = np.array([0.055, 0.032, 0.055], dtype=np.float32) if is_pistil else np.array([0.042, 0.026, 0.042], dtype=np.float32)
+        tip_col_vec = LILY_DEEP if is_pistil else LILY_SPOT
+        stamen_parts.append((tip + tip_ball * tip_scale, tip_ball, np.broadcast_to(tip_col_vec, (len(tip_ball), 3)).copy(), np.full(len(tip_ball), MAT_STAMEN, dtype=np.int64)))
+
+    s_cloud = PointCloud.from_parts(stamen_parts)
+
+    return LilyBloom(
+        origin=origin,
+        basis=basis,
+        scale=scale,
+        phase_offset=phase_offset,
+        petal_local=p_cloud.positions,
+        petal_normals=p_cloud.normals,
+        petal_colors=p_cloud.colors,
+        petal_materials=p_cloud.materials,
+        stamen_local=s_cloud.positions,
+        stamen_normals=s_cloud.normals,
+        stamen_colors=s_cloud.colors,
+        stamen_materials=s_cloud.materials,
+    )
+
+
+class MorphoButterfly:
+    def __init__(self, rng: np.random.Generator, span: float = 1.25) -> None:
+        half = span * 0.5
+        axis_1d = np.linspace(-1.0, 1.0, 26, dtype=np.float32)
+        gx, gz = np.meshgrid(axis_1d[axis_1d > 0.02], axis_1d, indexing="xy")
+        x = gx.ravel()
+        z = gz.ravel()
+        r = np.hypot(x, z)
+        deg = np.degrees(np.arctan2(z, x))
+
+        fore_limit = np.interp(deg, [-15.0, 5.0, 25.0, 45.0, 62.0, 75.0], [0.42, 0.76, 0.98, 1.06, 0.78, 0.0])
+        hind_limit = np.interp(deg, [-85.0, -68.0, -45.0, -25.0, -5.0, 8.0], [0.0, 0.55, 0.82, 0.80, 0.64, 0.0])
+        max_r = np.maximum(fore_limit, hind_limit)
+        keep = (r < max_r) & (max_r > 0.05)
+
+        x = x[keep] * half
+        z = z[keep] * half
+        q = np.clip(r[keep] / max_r[keep], 0.0, 1.0)
+        ang_deg = deg[keep]
+
+        col = lerp_color(WING_LIGHT, WING_MID, smooth_step(0.12, 0.65, q))
+        col = lerp_color(col, WING_EDGE, smooth_step(0.78, 0.88, q))
+        spot_pattern = smooth_step(0.89, 0.94, q) * (np.sin(ang_deg * 0.45) > 0.72).astype(np.float32)
+        col = lerp_color(col, np.array([232.0, 244.0, 255.0], dtype=np.float32), spot_pattern)
+
+        self.right_wing_xz = np.stack([x, z], axis=1).astype(np.float32)
+        self.wing_colors = np.concatenate([col, col], axis=0).astype(np.float32)
+        self.wing_materials = np.full(len(self.wing_colors), MAT_WING, dtype=np.int64)
+
+        body_pts = np.linspace(-0.48 * half, 0.46 * half, 18, dtype=np.float32)
+        self.body_local = np.stack([np.zeros_like(body_pts), np.full_like(body_pts, 0.02 * half), body_pts], axis=1)
+        self.body_normals = np.tile(np.array([0.0, 1.0, 0.0], dtype=np.float32), (len(self.body_local), 1))
+        self.body_colors = np.tile(np.array([86.0, 66.0, 60.0], dtype=np.float32), (len(self.body_local), 1))
+        self.body_materials = np.full(len(self.body_local), MAT_WING, dtype=np.int64)
+        self._rng = rng
+
+    @staticmethod
+    def trajectory(seconds: float) -> np.ndarray:
+        cycle = TAU * seconds / LOOP_SECONDS
+        early = max(0.0, -seconds / INTRO_SECONDS) if INTRO_SECONDS > 0.0 else 0.0
+        orbit = cycle - 4.2 * (early ** 1.5)
+        px = 2.15 * math.sin(orbit) - 4.2 * (early ** 6)
+        py = 2.05 + 0.26 * math.sin(2.0 * cycle + 0.5) + 0.08 * math.cos(5.0 * cycle) - 5.5 * (early ** 1.35)
+        pz = (1.85 + 0.45 * early) * math.cos(orbit)
+        return np.array([px, py, pz], dtype=np.float32)
+
+    def pose(self, seconds: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cycle = TAU * seconds / LOOP_SECONDS
+        beat = math.sin(BUTTERFLY_FLAPS * cycle)
+        flap_rad = math.radians(24.0 + 38.0 * beat)
+        cf, sf = math.cos(flap_rad), math.sin(flap_rad)
+
+        wx = self.right_wing_xz[:, 0]
+        wz = self.right_wing_xz[:, 1]
+        right_pos = np.stack([wx * cf, wx * sf, wz], axis=1)
+        left_pos = np.stack([-wx * cf, wx * sf, wz], axis=1)
+
+        right_nrm = np.tile(np.array([-sf, cf, 0.0], dtype=np.float32), (len(wx), 1))
+        left_nrm = np.tile(np.array([sf, cf, 0.0], dtype=np.float32), (len(wx), 1))
+
+        local_pos = np.concatenate([right_pos, left_pos, self.body_local], axis=0)
+        local_nrm = np.concatenate([right_nrm, left_nrm, self.body_normals], axis=0)
+
+        p_next = self.trajectory(seconds + 0.03)
+        p_prev = self.trajectory(seconds - 0.03)
+        forward = normalize_vec((p_next - p_prev) * np.array([1.0, 0.65, 1.0], dtype=np.float32))
+        side = normalize_vec(np.cross(np.array([-0.15, 1.0, 0.75], dtype=np.float32), forward))
+        up = np.cross(forward, side)
+        rot = np.stack([side, up, forward], axis=0)
+
+        origin = self.trajectory(seconds) + np.array([0.0, -0.04 * beat, 0.0], dtype=np.float32)
+        world_pos = local_pos @ rot + origin
+        world_nrm = normalize_vec(local_nrm @ rot)
+        world_col = np.concatenate([self.wing_colors, self.body_colors], axis=0)
+        world_mat = np.concatenate([self.wing_materials, self.body_materials], axis=0)
+        return world_pos, world_nrm, world_col, world_mat
+
+
+class BouquetRenderer:
+    def __init__(self, width: int, height: int, cell_w: int, cell_h: int) -> None:
+        self.width = width
+        self.height = height
+        self.cell_w = cell_w
+        self.cell_h = cell_h
+        self.cols = max(1, math.ceil(width / cell_w))
+        self.rows = max(1, math.ceil(height / cell_h))
+        self.cx = width * 0.5
+        self.cy = height * 0.5
+        self.focal = width * CAMERA_DISTANCE / VIEW_WIDTH
+
+        rng = np.random.default_rng(SEED)
+        approx_spacing = max(0.035, 0.85 * cell_w / self.focal * CAMERA_DISTANCE)
+
+        static_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        static_parts.extend(build_wrap_and_ribbon(rng, approx_spacing * 1.25))
+        static_parts.extend(build_leaves(rng, approx_spacing * 0.95))
+        static_parts.extend(build_roses(rng, approx_spacing * 0.95))
+        static_cloud = PointCloud.from_parts(static_parts)
+
+        self.static_pos = static_cloud.positions
+        self.static_nrm = static_cloud.normals
+        self.static_col = static_cloud.colors
+        self.static_mat = static_cloud.materials
+
+        self.lilies: list[LilyBloom] = []
+        ring_specs = [(3, 28.0, 24.0), (6, 68.0, 0.0)]
+        idx_counter = 0
+        for count, polar_deg, az_offset_deg in ring_specs:
+            for k in range(count):
+                if idx_counter >= LILY_COUNT:
+                    break
+                polar = math.radians(polar_deg + rng.uniform(-3.0, 3.0))
+                az = TAU * k / count + math.radians(az_offset_deg + rng.uniform(-4.0, 4.0))
+                ax = direction_from_angles(polar, az)
+                self.lilies.append(
+                    create_lily_bloom(
+                        rng=rng,
+                        axis=ax,
+                        scale=float(rng.uniform(0.95, 1.08)),
+                        phase_offset=float(rng.uniform(0.0, TAU)),
+                        step_size=approx_spacing * 0.85,
+                    )
+                )
+                idx_counter += 1
+
+        self.butterfly = MorphoButterfly(rng, span=1.25) if BUTTERFLY_ENABLED else None
+
+        # Açılışta dışarıdan uçuşan ışık noktaları
+        all_targets = [self.static_pos]
+        all_colors = [self.static_col]
+        for lily in self.lilies:
+            all_targets.append(lily.origin + lily.petal_local * lily.scale)
+            all_colors.append(lily.petal_colors)
+        target_pool = np.concatenate(all_targets, axis=0)
+        color_pool = np.concatenate(all_colors, axis=0)
+        pick = rng.choice(len(target_pool), size=min(PARTICLE_COUNT, len(target_pool)), replace=False)
+        self.spark_targets = target_pool[pick]
+        self.spark_colors = color_pool[pick]
+        self.spark_starts = np.stack(
+            [
+                rng.uniform(-5.5, 5.5, len(pick)),
+                rng.uniform(-6.5, 5.5, len(pick)),
+                rng.uniform(-4.0, 4.5, len(pick)),
+            ],
+            axis=1,
+        ).astype(np.float32)
+        self.spark_launch = rng.uniform(0.0, 0.55, len(pick)).astype(np.float32)
+
+    def _assemble_world(self, seconds: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cycle = TAU * seconds / LOOP_SECONDS
+        intro_t = np.clip(seconds / INTRO_SECONDS, 0.0, 1.0) if INTRO_SECONDS > 0.0 else 1.0
+        global_bloom = smooth_step(0.18, 0.92, intro_t)
+
+        pos_list = [self.static_pos]
+        nrm_list = [self.static_nrm]
+        col_list = [self.static_col]
+        mat_list = [self.static_mat]
+
+        for lily in self.lilies:
+            breath = 0.06 * math.sin(2.0 * cycle + lily.phase_offset)
+            bloom_val = float(np.clip(global_bloom * (0.94 + breath), 0.0, 1.0))
+            # Taç yaprakları açılma oranına göre dışa ve hafif aşağı kıvrılır
+            open_angle = math.radians(12.0 + 42.0 * bloom_val)
+            ca, sa = math.cos(open_angle), math.sin(open_angle)
+            px = lily.petal_local[:, 0]
+            py = lily.petal_local[:, 1]
+            pz = lily.petal_local[:, 2]
+            rot_y = py * ca - np.hypot(px, pz) * sa * 0.25
+            rot_r = np.hypot(px, pz) * ca + py * sa * 0.25
+            base_r = np.maximum(np.hypot(px, pz), 1e-6)
+            scale_r = rot_r / base_r
+            deformed_local = np.stack([px * scale_r, rot_y, pz * scale_r], axis=1)
+
+            world_p = lily.origin + (deformed_local * lily.scale) @ lily.basis
+            world_n = normalize_vec(lily.petal_normals @ lily.basis)
+            pos_list.append(world_p)
+            nrm_list.append(world_n)
+            col_list.append(lily.petal_colors)
+            mat_list.append(lily.petal_materials)
+
+            stamen_grow = 0.40 + 0.60 * bloom_val
+            stamen_p = lily.origin + (lily.stamen_local * (lily.scale * stamen_grow)) @ lily.basis
+            stamen_n = normalize_vec(lily.stamen_normals @ lily.basis)
+            pos_list.append(stamen_p)
+            nrm_list.append(stamen_n)
+            col_list.append(lily.stamen_colors)
+            mat_list.append(lily.stamen_materials)
+
+        if self.butterfly is not None:
+            b_pos, b_nrm, b_col, b_mat = self.butterfly.pose(seconds)
+            pos_list.append(b_pos)
+            nrm_list.append(b_nrm)
+            col_list.append(b_col)
+            mat_list.append(b_mat)
+
+        return (
+            np.concatenate(pos_list, axis=0),
+            np.concatenate(nrm_list, axis=0),
+            np.concatenate(col_list, axis=0),
+            np.concatenate(mat_list, axis=0),
+        )
+
+    def render_frame(self, seconds: float) -> tuple[np.ndarray, np.ndarray, float, float]:
+        cycle = TAU * seconds / LOOP_SECONDS
+        yaw = cycle + math.radians(24.0)
+        tilt = math.radians(CAMERA_TILT_DEG)
+
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cx, sx = math.cos(tilt), math.sin(tilt)
+
+        rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
+        rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float32)
+        view_mat = (rot_x @ rot_y).T
+
+        world_pos, world_nrm, world_col, world_mat = self._assemble_world(seconds)
+        cam_pos = world_pos @ view_mat
+        cam_nrm = normalize_vec(world_nrm @ view_mat)
+
+        depth = np.maximum(CAMERA_DISTANCE - cam_pos[:, 2], 0.5)
+        proj_scale = self.focal / depth
+        sx_px = self.cx + proj_scale * cam_pos[:, 0]
+        sy_px = self.cy - proj_scale * (cam_pos[:, 1] + CENTER_Y)
+
+        cols_idx = np.floor(sx_px / self.cell_w).astype(np.int64)
+        rows_idx = np.floor(sy_px / self.cell_h).astype(np.int64)
+
+        valid = (cols_idx >= 0) & (cols_idx < self.cols) & (rows_idx >= 0) & (rows_idx < self.rows)
+        cols_idx = cols_idx[valid]
+        rows_idx = rows_idx[valid]
+        depth = depth[valid]
+        cam_nrm = cam_nrm[valid]
+        world_col = world_col[valid]
+        world_mat = world_mat[valid]
+
+        cell_ids = rows_idx * self.cols + cols_idx
+        total_cells = self.rows * self.cols
+        min_depth = np.full(total_cells, np.inf, dtype=np.float32)
+        np.minimum.at(min_depth, cell_ids, depth)
+
+        front_mask = depth <= (min_depth[cell_ids] + 0.045)
+        cell_ids = cell_ids[front_mask]
+        cam_nrm = cam_nrm[front_mask]
+        world_col = world_col[front_mask]
+        world_mat = world_mat[front_mask]
+
+        # Işıklandırma hesabı
+        ndotl = np.maximum(cam_nrm @ LIGHT_KEY, 0.0)
+        rim = np.maximum(cam_nrm @ LIGHT_RIM, 0.0) * 0.25
+        shaded = world_col * (0.42 + 0.72 * ndotl + rim)[:, None]
+
+        counts = np.maximum(np.bincount(cell_ids, minlength=total_cells), 1).astype(np.float32)
+        acc_r = np.bincount(cell_ids, weights=shaded[:, 0], minlength=total_cells) / counts
+        acc_g = np.bincount(cell_ids, weights=shaded[:, 1], minlength=total_cells) / counts
+        acc_b = np.bincount(cell_ids, weights=shaded[:, 2], minlength=total_cells) / counts
+
+        mat_grid = np.zeros(total_cells, dtype=np.int64)
+        np.maximum.at(mat_grid, cell_ids, world_mat)
+
+        # Açılış parçacıkları
+        if 0.0 <= seconds < INTRO_SECONDS:
+            t_norm = seconds / INTRO_SECONDS
+            p_prog = np.clip((t_norm - self.spark_launch) / 0.45, 0.0, 1.0)
+            active = p_prog > 0.0
+            if np.any(active):
+                ease = smooth_step(0.0, 1.0, p_prog[active])
+                arc_lift = np.sin(math.pi * ease) * 0.65
+                cur_3d = self.spark_starts[active] * (1.0 - ease)[:, None] + self.spark_targets[active] * ease[:, None]
+                cur_3d[:, 1] += arc_lift
+                c_cam = cur_3d @ view_mat
+                c_d = np.maximum(CAMERA_DISTANCE - c_cam[:, 2], 0.5)
+                c_sc = self.focal / c_d
+                px_x = np.floor((self.cx + c_sc * c_cam[:, 0]) / self.cell_w).astype(np.int64)
+                px_y = np.floor((self.cy - c_sc * (c_cam[:, 1] + CENTER_Y)) / self.cell_h).astype(np.int64)
+                in_b = (px_x >= 0) & (px_x < self.cols) & (px_y >= 0) & (px_y < self.rows)
+                if np.any(in_b):
+                    p_cells = px_y[in_b] * self.cols + px_x[in_b]
+                    p_col = lerp_color(SPARK_COLOR, self.spark_colors[active][in_b], ease[in_b])
+                    acc_r[p_cells] = np.maximum(acc_r[p_cells], p_col[:, 0])
+                    acc_g[p_cells] = np.maximum(acc_g[p_cells], p_col[:, 1])
+                    acc_b[p_cells] = np.maximum(acc_b[p_cells], p_col[:, 2])
+                    mat_grid[p_cells] = MAT_SPARK
+
+        color_grid = np.stack([acc_r, acc_g, acc_b], axis=-1).reshape(self.rows, self.cols, 3) * BRIGHTNESS
+        color_grid = np.clip(color_grid, 0.0, 255.0)
+        mat_2d = mat_grid.reshape(self.rows, self.cols)
+
+        intro_factor = smooth_step(0.18, 0.92, np.clip(seconds / INTRO_SECONDS, 0.0, 1.0)) if INTRO_SECONDS > 0.0 else 1.0
+        return color_grid, mat_2d, math.degrees(yaw) % 360.0, float(intro_factor)
+
+
+def find_monospace_font(px_size: int) -> pygame.font.Font:
+    candidates = ("Consolas", "JetBrains Mono", "DejaVu Sans Mono", "Courier New", "Liberation Mono")
+    matched = pygame.font.match_font(",".join(candidates), bold=True)
+    return pygame.font.Font(matched, px_size)
+
+
+class AsciiComposer:
+    def __init__(self, width: int, height: int) -> None:
+        self.scale_k = width / WIDTH
+        self.out_size = (width, height)
+        self.canvas = pygame.Surface(self.out_size, 0, 32)
+
+        glyph_px = max(8, round(CHAR_SIZE * self.scale_k))
+        font = find_monospace_font(glyph_px)
+        self.cell_w = max(4, font.size("0")[0])
+        self.cell_h = max(4, round(glyph_px * LINE_HEIGHT))
+        self.hud_font = find_monospace_font(max(12, round(HUD_SIZE * self.scale_k)))
+
+        self.renderer = BouquetRenderer(width, height, self.cell_w, self.cell_h)
+        self.grid_px = (self.renderer.cols * self.cell_w, self.renderer.rows * self.cell_h)
+        self.glyph_layer = pygame.Surface(self.grid_px, 0, 32)
+        self._prepare_glyph_atlas(font)
+
+    def _prepare_glyph_atlas(self, font: pygame.font.Font) -> None:
+        unique_chars = sorted(set("".join(ch for group in GLYPH_SETS for ch in group)))
+        self.space_idx = unique_chars.index(" ")
+        self.atlas = np.zeros((len(unique_chars), self.cell_w, self.cell_h), dtype=np.uint32)
+
+        for idx, ch in enumerate(unique_chars):
+            surf = pygame.Surface((self.cell_w, self.cell_h), 0, 32)
+            rendered = font.render(ch, True, (255, 255, 255))
+            surf.blit(rendered, (0, (self.cell_h - rendered.get_height()) // 2))
+            ink = pygame.surfarray.array3d(surf)[:, :, 0] / 255.0
+            gray = np.rint(255.0 * (CELL_FILL + (1.0 - CELL_FILL) * ink)).astype(np.uint32)
+            self.atlas[idx] = gray * 0x010101
+
+        flat_tokens = [tok for group in GLYPH_SETS for tok in group]
+        self.token_lengths = np.array([len(tok) for tok in flat_tokens], dtype=np.int64)
+        self.token_table = np.zeros((len(flat_tokens), int(self.token_lengths.max())), dtype=np.int64)
+        for idx, tok in enumerate(flat_tokens):
+            self.token_table[idx, : len(tok)] = [unique_chars.index(c) for c in tok]
+
+    def draw(self, seconds: float) -> pygame.Surface:
+        color_grid, mat_2d, angle_deg, bloom_ratio = self.renderer.render_frame(seconds)
+        rows, cols = np.indices(mat_2d.shape)
+
+        luma = color_grid[:, :, 0] * 0.30 + color_grid[:, :, 1] * 0.59 + color_grid[:, :, 2] * 0.11
+        tier = (luma > 55.0).astype(np.int64) + (luma > 125.0).astype(np.int64)
+        token_id = np.clip(mat_2d * 3 + tier, 0, len(self.token_lengths) - 1)
+        char_pos = (cols + 5 * rows) % self.token_lengths[token_id]
+        char_grid = self.token_table[token_id, char_pos]
+        char_grid[luma < 7.0] = self.space_idx
+
+        glyph_pixels = self.atlas[char_grid.T].transpose(0, 2, 1, 3).reshape(self.grid_px)
+        pygame.surfarray.blit_array(self.glyph_layer, glyph_pixels)
+
+        tint_surf = pygame.surfarray.make_surface(color_grid.astype(np.uint8).transpose(1, 0, 2))
+        tint_surf = pygame.transform.scale(tint_surf, self.grid_px).convert(self.glyph_layer)
+        self.glyph_layer.blit(tint_surf, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+
+        self.canvas.fill(BACKGROUND)
+        self.canvas.blit(self.glyph_layer, (0, 0), special_flags=pygame.BLEND_RGB_MAX)
+
+        active_chars = int((char_grid != self.space_idx).sum())
+        self._draw_overlay(angle_deg, bloom_ratio, active_chars)
+        return self.canvas
+
+    def _draw_overlay(self, angle_deg: float, bloom_ratio: float, active_chars: int) -> None:
+        margin = round(HUD_MARGIN * self.scale_k)
+        line_h = round(self.hud_font.get_linesize() * 1.25)
+        lines = (
+            (AUTHOR_LABEL, (195, 195, 200)),
+            (f"rotation {angle_deg:06.2f} deg   bloom {bloom_ratio * 100:4.0f}%", (135, 135, 145)),
+            (f"glyphs {active_chars:,}", (135, 135, 145)),
+        )
+        top_y = self.out_size[1] - margin - line_h * len(lines)
+        for i, (text, col) in enumerate(lines):
+            surf = self.hud_font.render(text, True, col)
+            self.canvas.blit(surf, (margin, top_y + i * line_h))
+
+
+class VideoExporter:
+    PRESETS = {
+        "social": ("libx264", "yuv420p", ["-crf", "15", "-preset", "medium", "-movflags", "+faststart"]),
+        "lossless": ("libx264rgb", "rgb24", ["-qp", "0", "-preset", "veryfast"]),
+    }
+
+    def __init__(self, preset: str) -> None:
+        import imageio.v2 as imageio
+
+        codec, pix_fmt, ffmpeg_args = self.PRESETS[preset]
+        self.total_frames = round((INTRO_SECONDS + LOOP_SECONDS) * FPS)
+        self.frame_idx = 0
+
+        script_path = Path(__file__).resolve()
+        out_dir = script_path.parent / VIDEO_FOLDER
+        out_dir.mkdir(parents=True, exist_ok=True)
+        suffix = "" if preset == "social" else f"_{preset}"
+        self.output_file = out_dir / f"{script_path.stem}{suffix}.mp4"
+        self.temp_file = self.output_file.with_suffix(".part.mp4")
+
+        self.writer = imageio.get_writer(
+            str(self.temp_file),
+            fps=FPS,
+            codec=codec,
+            quality=None,
+            pixelformat=pix_fmt,
+            macro_block_size=2,
+            ffmpeg_params=ffmpeg_args,
+        )
+
+    def render_next(self, composer: AsciiComposer) -> bool:
+        frame_surf = composer.draw(self.frame_idx / FPS)
+        rgb_frame = pygame.surfarray.array3d(frame_surf).swapaxes(0, 1).copy()
+        self.writer.append_data(rgb_frame)
+        self.frame_idx += 1
+        if self.frame_idx < self.total_frames:
+            return False
+        self.writer.close()
+        self.temp_file.replace(self.output_file)
+        return True
+
+    def abort(self) -> None:
+        self.writer.close()
+        self.temp_file.unlink(missing_ok=True)
+
+
+def run_batch_export(width: int, height: int, preset: str) -> None:
+    pygame.display.set_mode((1, 1), pygame.HIDDEN)
+    exporter = VideoExporter(preset)
+    try:
+        composer = AsciiComposer(width, height)
+        while not exporter.render_next(composer):
+            if exporter.frame_idx % 15 == 0:
+                print(f"kare {exporter.frame_idx}/{exporter.total_frames}", flush=True)
+    except BaseException:
+        exporter.abort()
+        raise
+    print(f"Kaydedildi: {exporter.output_file}", flush=True)
+
+
+def run_window(width: int, height: int) -> None:
+    pygame.display.set_caption("Lilyum Buketi ve Kelebek")
+    screen = pygame.display.set_mode((max(360, width // 2), max(640, height // 2)), pygame.RESIZABLE)
+    composer = AsciiComposer(width, height)
+    clock = pygame.time.Clock()
+    elapsed = 0.0
+    paused = False
+
+    while True:
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                return
+            if ev.type == pygame.KEYDOWN:
+                if ev.key == pygame.K_ESCAPE:
+                    return
+                if ev.key == pygame.K_SPACE:
+                    paused = not paused
+                elif ev.key == pygame.K_r:
+                    elapsed = 0.0
+
+        dt = min(clock.tick(FPS) / 1000.0, 0.1)
+        if not paused:
+            elapsed += dt
+
+        frame = composer.draw(elapsed)
+        sw, sh = screen.get_size()
+        scaled = pygame.transform.smoothscale(frame, (sw, sh))
+        screen.fill(BACKGROUND)
+        screen.blit(scaled, (0, 0))
+        pygame.display.flip()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ASCII lilyum buketi ve mavi kelebek animasyonu")
+    parser.add_argument("--scale", type=float, default=VIDEO_SCALE, help="Çözünürlük ölçeği")
+    parser.add_argument("--export", choices=tuple(VideoExporter.PRESETS), help="Videoyu dosyaya aktar")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if not (0.2 <= args.scale <= 4.0):
+        raise SystemExit("--scale 0.2 ile 4.0 arasında olmalıdır.")
+
+    width = 2 * round(WIDTH * args.scale / 2)
+    height = 2 * round(HEIGHT * args.scale / 2)
+
+    pygame.init()
+    try:
+        if args.export:
+            run_batch_export(width, height, args.export)
+        else:
+            run_window(width, height)
+    finally:
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
