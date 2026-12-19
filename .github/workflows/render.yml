@@ -31,7 +31,9 @@ jobs:
       - name: Save video
         run: |
           mkdir -p video
-          cp "video/lily_bouquet (1).mp4" video/animation.mp4
+          MP4_FILE=$(find . -maxdepth 3 -name "*.mp4" ! -path "./video/animation.mp4" | head -n 1)
+          echo "Bulunan video: $MP4_FILE"
+          cp "$MP4_FILE" video/animation.mp4
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add video/animation.mp4
